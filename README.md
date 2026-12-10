@@ -2,7 +2,7 @@
 
 懒人一键脚本：基于 nftables 的 **IP 白名单防火墙 + 端口转发（TCP+UDP）**，适合用 VPS 做中转。
 
-最新正式版为 **[v2.1.0](https://github.com/mozziexwz/whitelist_forward_nft/releases/tag/v2.1.0)**，包含下述 IPv6 / 内核跨族转发，提供独立脚本和 SHA256 校验文件。主分支保留后续开发更新；旧 v2.0.0 仍只支持 IPv4→IPv4。
+最新正式版为 **[v2.2.0](https://github.com/mozziexwz/whitelist_forward_nft/releases/tag/v2.2.0)**，包含 IPv6 / 内核跨族转发、IPv6 非白名单静默与转发备注，提供独立脚本和 SHA256 校验文件。主分支保留后续开发更新；旧 v2.0.0 仍只支持 IPv4→IPv4。
 
 ## 功能
 
@@ -69,11 +69,11 @@ sudo bash nft.sh install-jool
 
 ## 安装与运行
 
-推荐下载 v2.1.0 正式版，校验后运行：
+推荐下载 v2.2.0 正式版，校验后运行：
 
 ```bash
-curl -fL https://github.com/mozziexwz/whitelist_forward_nft/releases/download/v2.1.0/nft.sh -o nft.sh &&
-curl -fL https://github.com/mozziexwz/whitelist_forward_nft/releases/download/v2.1.0/SHA256SUMS -o SHA256SUMS &&
+curl -fL https://github.com/mozziexwz/whitelist_forward_nft/releases/download/v2.2.0/nft.sh -o nft.sh &&
+curl -fL https://github.com/mozziexwz/whitelist_forward_nft/releases/download/v2.2.0/SHA256SUMS -o SHA256SUMS &&
 sha256sum -c SHA256SUMS && sudo bash nft.sh
 ```
 
@@ -223,7 +223,7 @@ rm -f /etc/sysctl.d/99-nft-sh-forward.conf   # 不再需要本脚本持久化转
 - `sudo bash tests/kernel_netns_test.sh`：需已安装匹配的 Jool 工具/模块，在隔离 network/mount namespace 中验证四方向 TCP/UDP、端口段、重复目标、白名单、绕过路径、大包及实例故障恢复
 - `sudo bash tests/kernel_netns_test.sh --same-ports`：额外验证四方向同号端口段保持端口
 - `shellcheck -S warning nft.sh tests/*.sh scripts/*.sh`：与 CI 相同的静态检查
-- `bash scripts/package_release.sh`：按脚本版本生成 `dist/v2.1.0/nft.sh` 和 `SHA256SUMS`，并校验版本号、LF 换行和产物哈希；不自动发布
+- `bash scripts/package_release.sh`：按脚本版本生成 `dist/v2.2.0/nft.sh` 和 `SHA256SUMS`，并校验版本号、LF 换行和产物哈希；不自动发布
 - GitHub Actions 会对每次提交运行 ShellCheck 和上述测试
 - 发布使用 `vX.Y.Z` 标签：Release 工作流要求该提交已通过主分支 CI，版本号与标签一致；附件上传到草稿并下载校验后再公开，已发布附件不覆盖。
 
@@ -241,7 +241,7 @@ rm -f /etc/sysctl.d/99-nft-sh-forward.conf   # 不再需要本脚本持久化转
 
 ## 更新说明
 
-### 主分支（未发布）
+### v2.2.0
 
 - 白名单启用时，非白名单 IPv6 地址不再收到 ping 等 ICMPv6 回复，与 IPv4 一致；只放行 hoplimit 255 的邻居发现和链路本地 MLD 查询，ICMPv6 错误报文按连接跟踪放行
 - 新增转发备注：`add-forward --remark`、`remark-forward`、菜单 4 / 5 填写备注、菜单 15 修改备注；备注单独保存，导入导出包含备注
