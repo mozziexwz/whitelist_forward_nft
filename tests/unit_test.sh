@@ -786,7 +786,7 @@ printf 'ipv6|18080|2001:db8::10|80\n' >> "$NFT_SH_FORWARD_FILE"
 out=$(run_cli remark-forward 18080 x 2>&1); rc=$?
 eq "双族同端口修改备注失败"           "1" "$rc"
 has "提示指定入站族"                  "$out" "--listen-family"
-lacks "不再重复报“没有找到”"          "$out" "没有找到"
+lacks "不再重复报没有找到"             "$out" "没有找到"
 lacks "删除命令同样不重复报错"        "$(run_cli del-forward 18080 2>&1)" "没有找到"
 ok "指定 --listen-family 修改备注"    run_cli remark-forward --listen-family ipv6 18080 v6备注
 eq "IPv6 入站转发的备注"              "v6备注" "$(remark_get 'ipv6|18080|2001:db8::10|80')"
