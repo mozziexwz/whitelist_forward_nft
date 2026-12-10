@@ -24,6 +24,9 @@ NC='\033[0m'
 WHITELIST_FILE="${NFT_SH_WHITELIST_FILE:-/etc/nftables_whitelist.txt}"
 FORWARD_FILE="${NFT_SH_FORWARD_FILE:-/etc/port_forward_nft.conf}"
 WHITELIST_ENABLED_FILE="${NFT_SH_ENABLED_FILE:-/etc/nftables_whitelist_enabled}"
+# 转发备注单独存放，转发配置格式不变（改备注不会触发规则或内核转换重建）。
+# 默认与转发配置同目录：/etc/port_forward_nft.remarks；测试只覆盖转发文件时也会自动隔离
+REMARK_FILE="${NFT_SH_REMARK_FILE:-${FORWARD_FILE%.conf}.remarks}"
 
 # nftables 表名与持久化（路径同样可用环境变量覆盖，供测试使用，避免改动测试机的 /etc）
 NFT_TABLE="unified"
@@ -38,7 +41,7 @@ LIBEXEC_DIR="${NFT_SH_LIBEXEC_DIR:-/usr/local/libexec/nft-sh}"
 SYSTEMD_DIR="${NFT_SH_SYSTEMD_DIR:-/etc/systemd/system}"
 XL_ID="" XL4="" XL6=""
 ACTION_LOCK_FD=""
-ROLLBACK_CONTEXT_KEYS=(WHITELIST_FILE FORWARD_FILE WHITELIST_ENABLED_FILE NFT_TABLE
+ROLLBACK_CONTEXT_KEYS=(WHITELIST_FILE FORWARD_FILE REMARK_FILE WHITELIST_ENABLED_FILE NFT_TABLE
     NFT_PERSIST_DIR NFT_PERSIST_FILE NFT_INCLUDE_LINE NFT_MAIN_CONF SYSCTL_FILE
     TRANSLATE_DIR TRANSLATE_DEPLOY LIBEXEC_DIR SYSTEMD_DIR NFT_SH_LOCK_FILE
     NFT_SH_XLATE_ID NFT_SH_XLATE_V4 NFT_SH_XLATE_V6)
@@ -61,6 +64,10 @@ ROLLBACK_PENDING=0  # 已安排后台回滚任务，快照目录由它负责清�
 CONFIRM_ALWAYS=0    # 本次应用一定要求确认（重新应用规则 / 导入配置）
 FWD_LS="" FWD_LE="" FWD_TIP="" FWD_TS="" FWD_TE=""   # fwd_validate 的校验结果
 FWD_FAMILY="ipv4"
+FWD_REMARK=""       # fwd_validate 规范化后的备注（空表示无备注）
+FWD_KEY=""          # fwd_select_index 选中转发的备注键
+REMARK_VALUE="" REMARK_ERROR=""   # remark_normalize 的结果 / 失败原因
+CLI_FAMILY="" CLI_REMARK="" CLI_CLEAR=0 CLI_ARGS=()   # cli_forward_opts 的解析结果
 
 # ============================================================================
 # 通用工具
@@ -506,13 +513,113 @@ invalid_forward_lines() {
     done < "$file"
 }
 
-# 新的本地端口范围是否和已有转发重叠；重叠时输出已有的那条并返回 0
+# ---------------------------------------------------------------------------
+# 转发备注：独立文件，每行 "入站族|本地端口|目标IP|目标端口|备注"。
+# 前 4 段与 list_forwards 的规范化结果一致，目标变了旧备注就自然对不上。
+# 备注只能用 printf '%s' 输出，不能传给 info / warn / error / echo -e（会解释 \033、\c）。
+# ---------------------------------------------------------------------------
+
+# 规范化并校验备注：先查原始输入，再只裁首尾 ASCII 空格，最后按字节限制长度。
+# 成功返回 0，结果在 REMARK_VALUE（空串表示无备注）；失败返回 1，原因在 REMARK_ERROR
+# （固定文案，不含备注原文）。不能用 trim()：它会删掉 \r、裁掉首尾 \t \n，使坏输入被放行。
+remark_normalize() {
+    local LC_ALL=C s="$1"
+    REMARK_VALUE="" REMARK_ERROR=""
+    case "$s" in
+        *'|'*) REMARK_ERROR="备注不能包含 |"; return 1 ;;
+    esac
+    # C0 控制字符、DEL，以及 UTF-8 编码的 C1 控制字符（U+0080-U+009F，部分终端把 U+009B 当作 ESC [）
+    if [[ $s == *[$'\x01'-$'\x1f'$'\x7f']* || $s == *$'\xc2'[$'\x80'-$'\x9f']* ]]; then
+        REMARK_ERROR="备注不能包含换行、制表符或其他控制字符"; return 1
+    fi
+    s="${s#"${s%%[! ]*}"}"
+    s="${s%"${s##*[! ]}"}"
+    if [ "${#s}" -gt 128 ]; then     # LC_ALL=C 下 ${#s} 是字节数
+        REMARK_ERROR="备注过长（最多 128 字节，约 42 个汉字）"; return 1
+    fi
+    REMARK_VALUE="$s"
+}
+
+# 备注键：入站族|本地端口|目标IP|目标端口（参数同 list_forwards 的一行）
+remark_key() {
+    local l="$1" t="$4"
+    [ "$1" = "$2" ] || l="$1-$2"
+    [ "$4" = "$5" ] || t="$4-$5"
+    printf '%s|%s|%s|%s' "${6:-ipv4}" "$l" "$3" "$t"
+}
+
+# 输出某个键的备注（没有则输出空）。比较时连同分隔符一起比，避免 80 匹配到 8080、80-90；
+# 坏行与纯空格行跳过，重复键取第一条合法行。文件不可读时静默返回（非 root 的 print-plan）
+remark_get() {
+    local key="$1" file="${2:-$REMARK_FILE}" line
+    [ -r "$file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ "${line:0:${#key}+1}" = "$key|" ] || continue
+        remark_normalize "${line:${#key}+1}" || continue
+        [ -n "$REMARK_VALUE" ] || continue
+        printf '%s' "$REMARK_VALUE"
+        return 0
+    done < "$file"
+}
+
+# 输出备注文件中仍然有效的行（规范化后的 "键|备注"）：键要对应转发文件中的一条转发，
+# 备注要合法且非空，同键只保留第一条；第 3 个参数指定的键跳过（由调用方重写）
+remark_filter() {
+    local file="$1" fwfile="$2" skip="${3:-}" line k ls le tip ts te family
+    local -A live=() seen=()
+    [ -f "$file" ] || return 0
+    while read -r ls le tip ts te family; do
+        live["$(remark_key "$ls" "$le" "$tip" "$ts" "$te" "$family")"]=1
+    done < <(list_forwards "$fwfile")
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" == *'|'* ]] || continue
+        k="${line%|*}"
+        [[ "$k" =~ ^(ipv4|ipv6)\|[0-9]+(-[0-9]+)?\|[0-9a-fA-F:.]+\|[0-9]+(-[0-9]+)?$ ]] || continue
+        [ -n "${live[$k]+x}" ] || continue
+        [ "$k" != "$skip" ] || continue
+        [ -z "${seen[$k]+x}" ] || continue
+        remark_normalize "${line##*|}" || continue
+        [ -n "$REMARK_VALUE" ] || continue
+        seen[$k]=1
+        printf '%s|%s\n' "$k" "$REMARK_VALUE"
+    done < "$file"
+}
+
+# 设置（非空）或清除（空）某个键的备注；顺带去重并丢掉坏行和对不上当前转发的孤儿行。
+# 没有任何备注时删除文件。失败返回非 0，由调用方恢复快照
+remark_set() {
+    local key="$1" value tmp
+    remark_normalize "$2" || return 1
+    value="$REMARK_VALUE"
+    [ -n "$value" ] || [ -f "$REMARK_FILE" ] || return 0
+    tmp=$(mktemp) || return 1
+    if ! { remark_filter "$REMARK_FILE" "$FORWARD_FILE" "$key" &&
+           { [ -z "$value" ] || printf '%s|%s\n' "$key" "$value"; }; } > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [ -s "$tmp" ]; then
+        cat "$tmp" > "$REMARK_FILE" || { rm -f "$tmp"; return 1; }   # 保留原文件权限
+    else
+        rm -f -- "$REMARK_FILE" || { rm -f "$tmp"; return 1; }
+    fi
+    rm -f "$tmp"
+}
+
+# 安全打印备注后缀 "  # 备注"（无备注时什么也不打印）
+print_remark_suffix() {
+    [ -z "$1" ] || printf '  # %s' "$1"
+}
+
+# 新的本地端口范围是否和已有转发重叠；重叠时输出已有的那条（含备注）并返回 0
 forward_conflict() {
     local s="$1" e="$2" want="${3:-ipv4}" ls le tip ts te family
     while read -r ls le tip ts te family; do
         [ "$want" = "$family" ] || continue
         if [ "$s" -le "$le" ] && [ "$e" -ge "$ls" ]; then
-            echo "本地 $(port_spec "$ls" "$le") → $tip:$(port_spec "$ts" "$te")"
+            printf '本地 %s → %s:%s' "$(port_spec "$ls" "$le")" "$tip" "$(port_spec "$ts" "$te")"
+            print_remark_suffix "$(remark_get "$(remark_key "$ls" "$le" "$tip" "$ts" "$te" "$family")")"
+            printf '\n'
             return 0
         fi
     done < <(list_forwards)
@@ -1524,7 +1631,11 @@ build_ruleset() {
             "ct state established,related accept"
             "ct state invalid drop"
             "iif \"lo\" accept"
-            "meta l4proto icmpv6 accept"
+            # 只放行本链路必需的 ICMPv6：邻居发现要求 hoplimit 255（跨路由器的包到不了 255），
+            # MLD 查询只接受链路本地源 + hoplimit 1。echo-request 等交给白名单；
+            # 错误报文（不可达 / PTB / 超时）由上面的 established,related 放行。
+            "icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept"
+            "ip6 saddr fe80::/10 ip6 hoplimit 1 icmpv6 type mld-listener-query accept"
             "ip6 saddr fe80::/10 udp dport 546 accept"
             "ip saddr @allowed_ips accept"
             "ip6 saddr @allowed_ips_v6 accept"
@@ -1586,7 +1697,8 @@ begin_action() {
         "$NFT_PERSIST_FILE" "$(detect_nft_main_conf)" "$TRANSLATE_DEPLOY" \
         "$TRANSLATE_DIR/live.forward" "$TRANSLATE_DIR/live.tcp" "$TRANSLATE_DIR/live.udp" "$TRANSLATE_DIR/live.deployment" \
         "$TRANSLATE_DIR/live.pool64" "$TRANSLATE_DIR/live.pool46" \
-        "$TRANSLATE_DIR/service.env" "$SYSTEMD_DIR/nft-sh-translate.service" "$LIBEXEC_DIR/nft.sh"; do
+        "$TRANSLATE_DIR/service.env" "$SYSTEMD_DIR/nft-sh-translate.service" "$LIBEXEC_DIR/nft.sh" \
+        "$REMARK_FILE"; do   # 新文件只能追加在末尾：cfg.1 / cfg.3 的编号被其他函数直接引用
         i=$((i + 1))
         printf '%s\n' "$f" > "$SNAPSHOT_DIR/cfg.$i.path" || { end_action; return 1; }
         if [ -f "$f" ]; then
@@ -1706,7 +1818,7 @@ load_rollback_context() {
     while IFS= read -r -d '' key; do
         IFS= read -r -d '' value || return 1
         case "$key" in
-            WHITELIST_FILE|FORWARD_FILE|WHITELIST_ENABLED_FILE|NFT_TABLE|NFT_PERSIST_DIR|NFT_PERSIST_FILE|NFT_INCLUDE_LINE|NFT_MAIN_CONF|SYSCTL_FILE|TRANSLATE_DIR|TRANSLATE_DEPLOY|LIBEXEC_DIR|SYSTEMD_DIR|NFT_SH_LOCK_FILE|NFT_SH_XLATE_ID|NFT_SH_XLATE_V4|NFT_SH_XLATE_V6) ;;
+            WHITELIST_FILE|FORWARD_FILE|REMARK_FILE|WHITELIST_ENABLED_FILE|NFT_TABLE|NFT_PERSIST_DIR|NFT_PERSIST_FILE|NFT_INCLUDE_LINE|NFT_MAIN_CONF|SYSCTL_FILE|TRANSLATE_DIR|TRANSLATE_DEPLOY|LIBEXEC_DIR|SYSTEMD_DIR|NFT_SH_LOCK_FILE|NFT_SH_XLATE_ID|NFT_SH_XLATE_V4|NFT_SH_XLATE_V6) ;;
             *) return 1 ;;
         esac
         [ -z "${values[$key]+present}" ] || return 1
@@ -2288,12 +2400,18 @@ ensure_ip_forward() {
     enable_ip_forward
 }
 
-# 校验转发参数：本地端口[-端口] 目标IP 目标端口[-端口]
-# 成功时结果保存在 FWD_LS FWD_LE FWD_TIP FWD_TS FWD_TE
+# 校验转发参数：本地端口[-端口] 目标IP 目标端口[-端口] [入站族] [备注]
+# 成功时结果保存在 FWD_LS FWD_LE FWD_TIP FWD_TS FWD_TE FWD_FAMILY FWD_REMARK
 fwd_validate() {
     local l t conflict
+    FWD_REMARK=""
     FWD_FAMILY="${4:-ipv4}"
     case "$FWD_FAMILY" in ipv4|ipv6) ;; *) error "错误: 入站地址族必须为 ipv4 或 ipv6"; return 1 ;; esac
+    if ! remark_normalize "${5:-}"; then
+        error "错误: $REMARK_ERROR"
+        return 1
+    fi
+    FWD_REMARK="$REMARK_VALUE"
     FWD_TIP=$(trim "$2")
     validate_target_ip "$FWD_TIP" || return 1
     FWD_TIP=$(normalize_ip_entry "$FWD_TIP") || return 1
@@ -2312,12 +2430,16 @@ fwd_validate() {
         return 1
     fi
     if conflict=$(forward_conflict "$FWD_LS" "$FWD_LE" "$FWD_FAMILY"); then
-        error "错误: 本地端口与已有转发重叠: $conflict"
+        # conflict 可能带备注，不能交给 error（echo -e）
+        printf '%b' "${RED}错误: 本地端口与已有转发重叠: "
+        printf '%s' "$conflict"
+        printf '%b\n' "${NC}"
         return 1
     fi
     check_local_ports "$FWD_LS" "$FWD_LE"
 }
 
+# 写入转发行和备注；任一步失败返回非 0，调用方负责恢复快照
 fwd_append() {
     local lspec tspec
     lspec=$(port_spec "$FWD_LS" "$FWD_LE")
@@ -2327,18 +2449,28 @@ fwd_append() {
     else
         append_line "$FORWARD_FILE" "$FWD_FAMILY|$lspec|$FWD_TIP|$tspec" || return 1
     fi
-    info "✓ 已添加转发: $FWD_FAMILY 本地 $lspec → $FWD_TIP:$tspec [TCP+UDP]"
+    # 没有备注时也调用一次：清掉同一条转发以前留下的旧备注
+    if ! remark_set "$(remark_key "$FWD_LS" "$FWD_LE" "$FWD_TIP" "$FWD_TS" "$FWD_TE" "$FWD_FAMILY")" "$FWD_REMARK"; then
+        error "✗ 写入备注文件 $REMARK_FILE 失败"
+        return 1
+    fi
+    printf '%b' "${GREEN}✓ 已添加转发: $FWD_FAMILY 本地 $lspec → $FWD_TIP:$tspec [TCP+UDP]"
+    print_remark_suffix "$FWD_REMARK"
+    printf '%b\n' "${NC}"
 }
 
-# 删除第 N 条（按 list_forwards 的顺序）转发，只改配置文件
+# 删除第 N 条（按 list_forwards 的顺序）转发，只改配置文件（同步删掉它的备注）
 fwd_remove_index() {
-    local target="$1" n=0 line tmp removed=""
+    local target="$1" n=0 line tmp removed="" parsed key="" old=""
+    local ls le tip ts te family
     tmp=$(mktemp) || return 1
     while IFS= read -r line || [ -n "$line" ]; do
-        if parse_forward_line "$line" >/dev/null; then
+        if parsed=$(parse_forward_line "$line"); then
             n=$((n + 1))
             if [ "$n" -eq "$target" ]; then
                 removed=$(trim "$line")
+                read -r ls le tip ts te family <<< "$parsed"
+                key=$(remark_key "$ls" "$le" "$tip" "$ts" "$te" "${family:-ipv4}")
                 continue
             fi
         fi
@@ -2354,10 +2486,15 @@ fwd_remove_index() {
         return 1
     fi
     rm -f "$tmp"
-    info "✓ 已删除转发: $removed"
+    old=$(remark_get "$key")
+    # 清备注失败不影响删除：残留行对不上任何转发，不会显示，重建同一条转发时也会先清掉
+    remark_set "$key" "" || warn "注意: 清除备注失败，残留的备注不会显示（$REMARK_FILE）"
+    printf '%b' "${GREEN}✓ 已删除转发: $removed"
+    print_remark_suffix "$old"
+    printf '%b\n' "${NC}"
 }
 
-# 按本地端口（段）查找转发的序号
+# 按本地端口（段）查找转发的序号。找不到返回 1；同一端口有多个入站族、需要指定时返回 2
 fwd_index_by_local() {
     local want n=0 ls le tip ts te family found="" count=0
     want=$(parse_port_spec "$1") || return 1
@@ -2370,24 +2507,65 @@ fwd_index_by_local() {
     done < <(list_forwards)
     if [ "$count" -gt 1 ]; then
         error "相同端口存在多个地址族，请指定 --listen-family ipv4|ipv6" >&2
-        return 1
+        return 2
     fi
     [ "$count" -eq 1 ] || return 1
     echo "$found"
 }
 
+# 选中第 N 条转发：结果放在 FWD_LS FWD_LE FWD_TIP FWD_TS FWD_TE FWD_FAMILY，备注键放在 FWD_KEY
+fwd_select_index() {
+    local want="$1" i=0 ls le tip ts te family
+    while read -r ls le tip ts te family; do
+        i=$((i + 1))
+        [ "$i" -eq "$want" ] || continue
+        FWD_LS="$ls" FWD_LE="$le" FWD_TIP="$tip" FWD_TS="$ts" FWD_TE="$te" FWD_FAMILY="$family"
+        FWD_KEY=$(remark_key "$ls" "$le" "$tip" "$ts" "$te" "$family")
+        return 0
+    done < <(list_forwards)
+    return 1
+}
+
+# 一条转发的显示文本（不含序号和备注）
+fwd_describe() {   # fwd_describe ls le tip ts te family
+    local target="$3" backend="nft"
+    [[ "$3" != *:* ]] || target="[$3]"
+    if { [[ "$3" == *:* ]] && [ "$6" = "ipv4" ]; } ||
+        { [[ "$3" != *:* ]] && [ "$6" = "ipv6" ]; }; then backend="Jool"; fi
+    printf '[TCP+UDP/%s] %s 本地:%s → %s:%s' "$backend" "$6" "$(port_spec "$1" "$2")" "$target" "$(port_spec "$4" "$5")"
+}
+
 show_forwards() {
-    local n=0 ls le tip ts te family backend target
+    local n=0 ls le tip ts te family
     while read -r ls le tip ts te family; do
         n=$((n + 1))
-        target="$tip"; backend="nft"
-        [[ "$tip" != *:* ]] || target="[$tip]"
-        if { [[ "$tip" == *:* ]] && [ "$family" = "ipv4" ]; } ||
-            { [[ "$tip" != *:* ]] && [ "$family" = "ipv6" ]; }; then backend="Jool"; fi
-        echo -e "${GREEN}[$n]${NC} [TCP+UDP/$backend] $family 本地:$(port_spec "$ls" "$le") → $target:$(port_spec "$ts" "$te")"
+        printf '%b' "${GREEN}[$n]${NC} "
+        fwd_describe "$ls" "$le" "$tip" "$ts" "$te" "$family"
+        print_remark_suffix "$(remark_get "$(remark_key "$ls" "$le" "$tip" "$ts" "$te" "$family")")"
+        printf '\n'
     done < <(list_forwards)
     if [ "$n" -eq 0 ]; then
         warn "(无转发规则)"
+    fi
+}
+
+# 更新已选中转发（FWD_KEY）的备注，只改备注文件，不重载规则。失败时恢复快照
+fwd_apply_remark() {
+    local remark="$1"
+    if ! remark_set "$FWD_KEY" "$remark"; then
+        [ -z "$SNAPSHOT_DIR" ] || restore_config_files "$SNAPSHOT_DIR"
+        error "✗ 写入备注文件 $REMARK_FILE 失败，备注未修改"
+        return 1
+    fi
+    if [ -n "$remark" ]; then
+        printf '%b' "${GREEN}✓ 备注已更新: "
+        fwd_describe "$FWD_LS" "$FWD_LE" "$FWD_TIP" "$FWD_TS" "$FWD_TE" "$FWD_FAMILY"
+        print_remark_suffix "$remark"
+        printf '%b\n' "${NC}"
+    else
+        printf '%b' "${GREEN}✓ 备注已清除: "
+        fwd_describe "$FWD_LS" "$FWD_LE" "$FWD_TIP" "$FWD_TS" "$FWD_TE" "$FWD_FAMILY"
+        printf '%b\n' "${NC}"
     fi
 }
 
@@ -2395,7 +2573,13 @@ show_forwards() {
 fwd_confirm_and_apply() {
     local confirm
     echo -e "\n${YELLOW}确认添加:${NC}"
+    echo -e "  入站地址族 ${GREEN}$FWD_FAMILY${NC}"
     echo -e "  本地端口 ${GREEN}$(port_spec "$FWD_LS" "$FWD_LE")${NC} → 目标 ${GREEN}$FWD_TIP:$(port_spec "$FWD_TS" "$FWD_TE")${NC}  [TCP+UDP]"
+    if [ -n "$FWD_REMARK" ]; then
+        printf '%b' "  备注 ${GREEN}"
+        printf '%s' "$FWD_REMARK"
+        printf '%b\n' "${NC}"
+    fi
     if is_whitelist_enabled; then
         echo -e "  ${RED}注意: 只有白名单IP才能访问此转发${NC}"
     fi
@@ -2411,7 +2595,7 @@ fwd_confirm_and_apply() {
 
 # 添加单个端口转发
 add_forward_single() {
-    local target_ip target_port local_port family
+    local target_ip target_port local_port family remark
     echo -e "\n${BLUE}【添加单端口转发】${NC}"
     echo -ne "${YELLOW}入站地址族 [ipv4/ipv6，默认 ipv4]: ${NC}"
     read -r family
@@ -2425,13 +2609,15 @@ add_forward_single() {
         error "错误: 端口段请使用菜单 5（添加端口段转发）"
         return 1
     fi
-    fwd_validate "$local_port" "$target_ip" "$target_port" "${family:-ipv4}" || return 1
+    echo -ne "${YELLOW}备注 (可选，直接回车跳过): ${NC}"
+    IFS= read -r remark   # IFS= 保留首尾空白和制表符，交给 remark_normalize 判定，与命令行一致
+    fwd_validate "$local_port" "$target_ip" "$target_port" "${family:-ipv4}" "$remark" || return 1
     fwd_confirm_and_apply
 }
 
 # 添加端口段转发
 add_forward_range() {
-    local target_ip ts te ls le family
+    local target_ip ts te ls le family remark
     echo -e "\n${BLUE}【添加端口段转发】${NC}"
     echo -ne "${YELLOW}入站地址族 [ipv4/ipv6，默认 ipv4]: ${NC}"
     read -r family
@@ -2445,7 +2631,9 @@ add_forward_range() {
     read -r ls
     echo -ne "${YELLOW}本地结束端口: ${NC}"
     read -r le
-    fwd_validate "$(trim "$ls")-$(trim "$le")" "$target_ip" "$(trim "$ts")-$(trim "$te")" "${family:-ipv4}" || return 1
+    echo -ne "${YELLOW}备注 (可选，直接回车跳过): ${NC}"
+    IFS= read -r remark
+    fwd_validate "$(trim "$ls")-$(trim "$le")" "$target_ip" "$(trim "$ts")-$(trim "$te")" "${family:-ipv4}" "$remark" || return 1
     fwd_confirm_and_apply
 }
 
@@ -2468,6 +2656,52 @@ delete_forward() {
         return 1
     fi
     fwd_remove_index $((10#$rule_num)) && apply_all_rules
+}
+
+# 修改转发备注：只改备注文件，不重载规则（不断流、不需要 60 秒确认）
+edit_forward_remark() {
+    local n rule_num old new confirm
+    n=$(list_forwards | wc -l)
+    if [ "$n" -eq 0 ]; then
+        error "无转发规则"
+        return 0
+    fi
+    echo -e "\n${BLUE}【修改转发备注】${NC}"
+    show_forwards
+    echo -ne "\n${YELLOW}序号 (0取消): ${NC}"
+    read -r rule_num
+    rule_num=$(trim "$rule_num")
+    [ "$rule_num" = "0" ] && return 0
+    if ! [[ "$rule_num" =~ ^[0-9]{1,6}$ ]] || [ $((10#$rule_num)) -lt 1 ] || [ $((10#$rule_num)) -gt "$n" ]; then
+        error "无效序号（请输入 1-$n）"
+        return 1
+    fi
+    fwd_select_index $((10#$rule_num)) || { error "无效序号"; return 1; }
+    old=$(remark_get "$FWD_KEY")
+    printf '\n所选规则: '
+    fwd_describe "$FWD_LS" "$FWD_LE" "$FWD_TIP" "$FWD_TS" "$FWD_TE" "$FWD_FAMILY"
+    printf '\n当前备注: '
+    if [ -n "$old" ]; then printf '%s\n' "$old"; else printf '(无)\n'; fi
+    echo -ne "${YELLOW}新备注 (直接回车表示清除): ${NC}"
+    IFS= read -r new || return 0
+    if ! remark_normalize "$new"; then
+        error "错误: $REMARK_ERROR"
+        return 1
+    fi
+    new="$REMARK_VALUE"
+    if [ "$new" = "$old" ]; then
+        info "备注未修改"
+        return 0
+    fi
+    if [ -z "$new" ]; then
+        echo -ne "${RED}确认清除备注? [y/N]: ${NC}"
+        read -r confirm
+        if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+            info "备注未修改"
+            return 0
+        fi
+    fi
+    fwd_apply_remark "$new"
 }
 
 # ============================================================================
@@ -2501,6 +2735,7 @@ clear_all_rules() {
             read -r confirm
             if [[ "$confirm" =~ ^[Yy]$ ]]; then
                 : > "$FORWARD_FILE"
+                rm -f -- "$REMARK_FILE"
                 apply_all_rules && info "✓ 已清除所有转发端口"
             fi
             ;;
@@ -2525,6 +2760,7 @@ clear_all_rules() {
             fi
             : > "$WHITELIST_FILE"
             : > "$FORWARD_FILE"
+            rm -f -- "$REMARK_FILE"
             if [ "$translated" = 1 ]; then
                 translation_uninstall || return 1
                 rm -f "$TRANSLATE_DEPLOY" "$LIBEXEC_DIR/nft.sh"
@@ -2546,7 +2782,7 @@ export_config() {
     local backup f
     local -a members=()
     backup="$PWD/nftables_backup_$(date +%Y%m%d_%H%M%S).tar.gz"
-    for f in "$WHITELIST_FILE" "$FORWARD_FILE" "$WHITELIST_ENABLED_FILE" "$TRANSLATE_DEPLOY"; do
+    for f in "$WHITELIST_FILE" "$FORWARD_FILE" "$WHITELIST_ENABLED_FILE" "$TRANSLATE_DEPLOY" "$REMARK_FILE"; do
         [ -f "$f" ] && members+=("${f#/}")
     done
     if [ ${#members[@]} -eq 0 ]; then
@@ -2573,8 +2809,8 @@ read_backup_member() {
 
 # 导入配置：只读取本脚本的三个配置文件，内容逐条校验后再写入
 import_config() {
-    local backup_file tmpd src total valid found=0 wl_ok=0 wl_bad=0 fw_ok=0 fw_bad=0
-    local ls le tip ts te family flag name target
+    local backup_file tmpd src total valid found=0 wl_ok=0 wl_bad=0 fw_ok=0 fw_bad=0 rm_ok="" rm_bad=0
+    local ls le tip ts te family flag name target fwsrc
     echo -ne "备份文件路径: "
     read -r backup_file
     backup_file=$(trim "$backup_file")
@@ -2634,13 +2870,38 @@ import_config() {
         fi
         cp "$src" "$tmpd/deployment.valid" || { rm -rf "$tmpd"; return 1; }
     fi
-    for name in whitelist forward enabled deployment; do
+    # 备注：① 备份带备注文件 → 只保留能对上导入后转发的合法备注（同键取第一条）；
+    # ② 备份有转发但没有备注 → 导入后应无备注；③ 两者都没有 → 不动现有备注
+    src="$tmpd/remark"
+    if read_backup_member "$backup_file" "${REMARK_FILE#/}" "$src"; then
+        fwsrc="$FORWARD_FILE"
+        [ -f "$tmpd/forward.valid" ] && fwsrc="$tmpd/forward.valid"
+        remark_filter "$src" "$fwsrc" > "$tmpd/remark.valid"
+        rm_ok=$(wc -l < "$tmpd/remark.valid" | tr -d ' ')
+        rm_bad=$(( $(grep -c . "$src" || true) - rm_ok ))
+    elif [ -f "$tmpd/forward.valid" ]; then
+        : > "$tmpd/remark.valid"
+    fi
+    for name in whitelist forward enabled deployment remark; do
         [ -f "$tmpd/$name.valid" ] || continue
         case "$name" in
             whitelist) target="$WHITELIST_FILE" ;;
             forward) target="$FORWARD_FILE" ;;
             enabled) target="$WHITELIST_ENABLED_FILE" ;;
             deployment) target="$TRANSLATE_DEPLOY"; mkdir -p "$TRANSLATE_DIR" || { rm -rf "$tmpd"; return 1; } ;;
+            remark)
+                target="$REMARK_FILE"
+                if [ ! -s "$tmpd/remark.valid" ]; then
+                    # 没有备注就不留文件（不写 0 字节空文件）
+                    if ! rm -f -- "$REMARK_FILE"; then
+                        error "删除 $REMARK_FILE 失败，已取消导入"
+                        restore_config_files "$SNAPSHOT_DIR"
+                        rm -rf "$tmpd"
+                        return 1
+                    fi
+                    continue
+                fi
+                ;;
         esac
         if ! cat "$tmpd/$name.valid" > "$target"; then
             error "写入 $target 失败，已取消导入"
@@ -2650,9 +2911,12 @@ import_config() {
         fi
     done
     rm -rf "$tmpd"
-    info "已读取备份: 白名单 ${wl_ok} 条，转发 ${fw_ok} 条"
+    info "已读取备份: 白名单 ${wl_ok} 条，转发 ${fw_ok} 条${rm_ok:+，备注 ${rm_ok} 条}"
     if [ $((wl_bad + fw_bad)) -gt 0 ]; then
         warn "跳过了 ${wl_bad} 条无效白名单、${fw_bad} 条无效转发"
+    fi
+    if [ "$rm_bad" -gt 0 ]; then
+        warn "跳过了 ${rm_bad} 条无效、重复或对不上转发的备注"
     fi
     CONFIRM_ALWAYS=1
     apply_all_rules
@@ -2767,6 +3031,7 @@ main_menu() {
         echo -e "${GREEN}5.${NC} 添加端口段转发"
         echo -e "${GREEN}6.${NC} 删除端口转发"
         echo -e "${GREEN}7.${NC} 启用IP转发(sysctl)"
+        echo -e "${GREEN}15.${NC} 修改转发备注"
         echo ""
         echo -e "${BLUE}【系统】${NC}"
         echo -e "${GREEN}8.${NC} 应用所有规则"
@@ -2778,7 +3043,7 @@ main_menu() {
         echo -e "${GREEN}14.${NC} 检查跨族转发依赖"
         echo -e "${GREEN}0.${NC} 退出"
         echo ""
-        echo -ne "选择 [0-14]: "
+        echo -ne "选择 [0-15]: "
         if ! read -r choice; then
             echo ""
             exit 0
@@ -2787,7 +3052,7 @@ main_menu() {
 
         # 会修改配置或规则的操作，先记录快照，失败或超时可以恢复
         case "$choice" in
-            1|2|3|4|5|6|8|10|12)
+            1|2|3|4|5|6|8|10|12|15)
                 if ! begin_action; then
                     error "无法保存操作前的快照，已取消"
                     continue
@@ -2810,6 +3075,7 @@ main_menu() {
             12) import_config ;;
             13) install_jool ;;
             14) jool_kernel_diagnostics; check_jool || jool_install_hint ;;
+            15) edit_forward_remark ;;
             0) echo ""; exit 0 ;;
             *) error "无效选择" ;;
         esac
@@ -2875,9 +3141,12 @@ nft.sh $VERSION - nftables 白名单防火墙 + 端口转发管理脚本
   $me add-ip <IP/CIDR>                    添加白名单（如 1.2.3.4、1.2.3.0/24、2001:db8::/32）
   $me del-ip <IP/CIDR>                    删除白名单
   $me whitelist on|off                    启用 / 关闭白名单
-  $me add-forward [--listen-family ipv4|ipv6] <本地端口> <目标IP> <目标端口>
+  $me add-forward [--listen-family ipv4|ipv6] [--remark <备注>] <本地端口> <目标IP> <目标端口>
                                           添加 TCP+UDP 转发，端口可以写成段，如 10000-10010
   $me del-forward [--listen-family ipv4|ipv6] <本地端口>
+  $me remark-forward [--listen-family ipv4|ipv6] <本地端口> <备注>
+  $me remark-forward [--listen-family ipv4|ipv6] --clear <本地端口>
+                                          修改 / 清除转发备注（只改备注，不重载规则）
   $me ip-forward                          开启 IPv4 转发
   $me install-jool                        安装并验证 Jool 依赖（不应用防火墙）
   $me check-jool                          只读检查跨族工具、当前内核及模块版本
@@ -2888,11 +3157,54 @@ nft.sh $VERSION - nftables 白名单防火墙 + 端口转发管理脚本
 说明:
   - 在 SSH 终端中修改白名单后，需要在 ${ROLLBACK_TIMEOUT} 秒内确认，否则自动回滚
   - 非交互运行（如 cron）时，可能导致失联的操作会被拒绝；确认无误可设置 NFT_SH_FORCE=1
+  - 转发命令的选项可放在端口参数前后；备注以 - 开头时用 -- 结束选项，如: remark-forward 8080 -- -备用
+  - 备注最多 128 字节（约 42 个汉字），不能包含 | 和控制字符；remark-forward 传空字符串等同 --clear
 EOF
 }
 
+# 解析转发子命令的选项（可放在位置参数前后，-- 结束选项）。
+# 第 1 个参数是允许的选项名，如 "listen-family remark"。结果在 CLI_FAMILY CLI_REMARK CLI_CLEAR CLI_ARGS
+cli_forward_opts() {
+    local allowed=" $1 " opt
+    shift
+    CLI_FAMILY="" CLI_REMARK="" CLI_CLEAR=0 CLI_ARGS=()
+    while [ $# -gt 0 ]; do
+        opt="$1"
+        case "$opt" in
+            --) shift; CLI_ARGS+=("$@"); return 0 ;;
+            --listen-family|--remark|--clear)
+                if [[ "$allowed" != *" ${opt#--} "* ]]; then
+                    printf '错误: 不支持的选项 %s\n' "$opt" >&2
+                    return 2
+                fi
+                if [ "$opt" = --clear ]; then
+                    CLI_CLEAR=1; shift; continue
+                fi
+                if [ $# -lt 2 ]; then
+                    printf '错误: %s 需要一个参数\n' "$opt" >&2
+                    return 2
+                fi
+                if [ "$opt" = --listen-family ]; then
+                    case "$2" in
+                        ipv4|ipv6) CLI_FAMILY="$2" ;;
+                        *) printf '错误: --listen-family 只能是 ipv4 或 ipv6\n' >&2; return 2 ;;
+                    esac
+                else
+                    CLI_REMARK="$2"
+                fi
+                shift 2
+                ;;
+            -?*)
+                printf '错误: 不支持的选项 %s\n' "$opt" >&2
+                return 2
+                ;;
+            *) CLI_ARGS+=("$opt"); shift ;;
+        esac
+    done
+}
+
 run_cli() {
-    local cmd="$1" rc=0 idx family=""
+    local cmd="$1" rc=0 idx
     shift
     CLI_MODE=1
     case "$cmd" in
@@ -2944,39 +3256,70 @@ run_cli() {
             esac
             ;;
         add-forward)
-            if [ "${1:-}" = "--listen-family" ]; then
-                [ $# -ge 2 ] || return 2
-                family="$2"; shift 2
-                case "$family" in ipv4|ipv6) ;; *) return 2 ;; esac
-            fi
-            if [ $# -ne 3 ]; then
+            cli_forward_opts "listen-family remark" "$@" || return 2
+            if [ "${#CLI_ARGS[@]}" -ne 3 ]; then
                 usage >&2
                 return 2
             fi
             begin_action || return 1
-            if fwd_validate "$1" "$2" "$3" "${family:-ipv4}"; then
-                fwd_append && apply_all_rules
-                rc=$?
+            if fwd_validate "${CLI_ARGS[0]}" "${CLI_ARGS[1]}" "${CLI_ARGS[2]}" "${CLI_FAMILY:-ipv4}" "$CLI_REMARK"; then
+                # fwd_append 写转发行和备注两个文件，中途失败要恢复，不能留下未应用的转发行
+                if fwd_append; then
+                    apply_all_rules      # 失败时内部已恢复快照
+                    rc=$?
+                else
+                    restore_config_files "$SNAPSHOT_DIR"
+                    rc=1
+                fi
             else
                 rc=1
             fi
             ;;
-        del-forward)
-            if [ "${1:-}" = "--listen-family" ]; then
-                [ $# -ge 2 ] || return 2
-                family="$2"; shift 2
-                case "$family" in ipv4|ipv6) ;; *) return 2 ;; esac
+        remark-forward)
+            cli_forward_opts "listen-family clear" "$@" || return 2
+            if [ "$CLI_CLEAR" -eq 1 ]; then
+                if [ "${#CLI_ARGS[@]}" -eq 2 ]; then
+                    printf '错误: --clear 不能和备注同时使用\n' >&2
+                    return 2
+                fi
+                [ "${#CLI_ARGS[@]}" -eq 1 ] || { usage >&2; return 2; }
+                CLI_REMARK=""
+            else
+                [ "${#CLI_ARGS[@]}" -eq 2 ] || { usage >&2; return 2; }
+                CLI_REMARK="${CLI_ARGS[1]}"      # 空字符串等同 --clear
             fi
-            if [ $# -ne 1 ]; then
+            if ! remark_normalize "$CLI_REMARK"; then
+                error "错误: $REMARK_ERROR"
+                return 1
+            fi
+            CLI_REMARK="$REMARK_VALUE"
+            begin_action || return 1
+            idx=$(fwd_index_by_local "${CLI_ARGS[0]}" "$CLI_FAMILY")
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+                fwd_select_index "$idx" && fwd_apply_remark "$CLI_REMARK"
+                rc=$?
+            else
+                # 返回 2 表示同端口有多个入站族，提示已经打印过
+                [ "$rc" -eq 2 ] || error "没有找到本地端口为 ${CLI_ARGS[0]} 的转发"
+                rc=1
+            fi
+            ;;
+        del-forward)
+            cli_forward_opts "listen-family" "$@" || return 2
+            if [ "${#CLI_ARGS[@]}" -ne 1 ]; then
                 usage >&2
                 return 2
             fi
             begin_action || return 1
-            if idx=$(fwd_index_by_local "$1" "$family"); then
+            idx=$(fwd_index_by_local "${CLI_ARGS[0]}" "$CLI_FAMILY")
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
                 fwd_remove_index "$idx" && apply_all_rules
                 rc=$?
             else
-                error "没有找到本地端口为 $1 的转发"
+                # 返回 2 表示同端口有多个入站族，提示已经打印过，不再报“没有找到”
+                [ "$rc" -eq 2 ] || error "没有找到本地端口为 ${CLI_ARGS[0]} 的转发"
                 rc=1
             fi
             ;;

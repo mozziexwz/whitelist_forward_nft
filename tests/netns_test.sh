@@ -123,6 +123,34 @@ expect_blocked() {   # expect_blocked 描述 命名空间 协议 地址 端口 [
     fi
 }
 
+# ping -6 的退出码：0 有回复，1 发出了请求但没有回复，其他（2 等）是命令本身出错
+ping6_rc() {   # ping6_rc 命名空间 源地址 目的地址
+    ip netns exec "$1" ping -6 -c 2 -W 1 -I "$2" "$3" >/dev/null 2>&1
+    echo $?
+}
+
+expect_ping() {           # expect_ping 描述 命名空间 源地址 目的地址
+    local desc="$1" rc
+    rc=$(ping6_rc "$2" "$3" "$4")
+    if [ "$rc" -eq 0 ]; then pass "$desc"; else fail "$desc（ping 退出码 $rc）"; fi
+}
+
+expect_ping_blocked() {   # 只认退出码 1，避免 ping 命令出错被误判成“已拦截”
+    local desc="$1" rc
+    rc=$(ping6_rc "$2" "$3" "$4")
+    if [ "$rc" -eq 1 ]; then pass "$desc"; else fail "$desc（应无回复、退出码 1，实际退出码 $rc）"; fi
+}
+
+status_has() {   # status_has 描述 子串 [lacks]
+    local out
+    out=$(run_relay status)
+    if [[ "$out" == *"$2"* ]]; then
+        if [ "${3:-}" = lacks ]; then fail "$1（不应出现 '$2'）"; else pass "$1"; fi
+    else
+        if [ "${3:-}" = lacks ]; then pass "$1"; else fail "$1（未找到 '$2'）"; fi
+    fi
+}
+
 check() {      # check 描述 命令...
     local desc="$1"
     shift
@@ -317,7 +345,7 @@ main() {
         echo "需要 root 权限运行: sudo bash $0"
         exit 1
     fi
-    for cmd in nft ip python3; do
+    for cmd in nft ip python3 ping; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             echo "缺少命令: $cmd"
             exit 1
@@ -384,6 +412,15 @@ main() {
     expect "IPv6 白名单 UDP 可以访问本机" "relay6:9999" "$CLI" udp 2001:db8:1::1 9999 2001:db8:1::2
     expect_blocked "IPv6 非白名单 TCP 被拦截" "$CLI" tcp 2001:db8:1::1 9999 2001:db8:1::3
     expect_blocked "IPv6 非白名单 UDP 被拦截" "$CLI" udp 2001:db8:1::1 9999 2001:db8:1::3
+    # 先确认 ping -6 -I 本身可用，再测拦截，避免命令出错被当成“无回复”
+    expect_ping "IPv6 白名单 ping 有回复" "$CLI" 2001:db8:1::2 2001:db8:1::1
+    expect_ping_blocked "IPv6 非白名单 ping 无回复" "$CLI" 2001:db8:1::3 2001:db8:1::1
+    expect_ping "中继主动 ping 非白名单客户端（回包走 established）" "$RELAY" 2001:db8:1::1 2001:db8:1::3
+    # 清空两侧邻居表后由中继先发起：中继要靠 input 放行客户端回来的 NA（hoplimit 255）才能解析成功
+    check "清空客户端 IPv6 邻居表" ip -n "$CLI" -6 neigh flush dev "$C_LINK"
+    check "清空中继 IPv6 邻居表" ip -n "$RELAY" -6 neigh flush dev "$R0_LINK"
+    expect_ping "清空邻居表后中继重新解析客户端（NDP 正常）" "$RELAY" 2001:db8:1::1 2001:db8:1::2
+    expect "清空邻居表后 IPv6 白名单 TCP 仍可连通" "relay6:9999" "$CLI" tcp 2001:db8:1::1 9999 2001:db8:1::2
 
     # 前面的测试先证明无回程路由也能通过 masquerade 转发；再补路由验证普通转发流量。
     check "添加普通路由流量的回程路由" ip -n "$TGT" route add 10.10.1.0/24 via 10.10.2.1
@@ -396,10 +433,27 @@ main() {
     expect "关闭后任意 IP 可以使用转发" "target:80" "$CLI" tcp 10.10.1.1 8080 10.10.1.3
     expect "关闭后任意 IP 可以访问本机服务" "relay:9999" "$CLI" tcp 10.10.1.1 9999 10.10.1.3
     expect "关闭后 IPv6 非白名单也可访问" "relay6:9999" "$CLI" tcp 2001:db8:1::1 9999 2001:db8:1::3
+    expect_ping "关闭后 IPv6 非白名单 ping 有回复" "$CLI" 2001:db8:1::3 2001:db8:1::1
     run_ok "重新启用白名单" whitelist on
     expect_blocked "重新启用后非白名单 IP 被拦截" "$CLI" tcp 10.10.1.1 8080 10.10.1.3
+    expect_ping_blocked "重新启用后 IPv6 非白名单 ping 再次无回复" "$CLI" 2001:db8:1::3 2001:db8:1::1
     run_ok "删除端口段转发" del-forward 10000-10002
     expect_blocked "删除后不再转发" "$CLI" tcp 10.10.1.1 10001 10.10.1.2
+
+    echo "== 转发备注 =="
+    run_ok "添加带备注的转发" add-forward --remark '测试 备注' 8081 10.10.2.2 80
+    status_has "status 显示备注" '本地:8081 → 10.10.2.2:80  # 测试 备注'
+    expect "带备注的转发正常工作" "target:80" "$CLI" tcp 10.10.1.1 8081 10.10.1.2
+    check "转发配置文件不含备注" test "$(grep -c '测试' "$NFT_SH_FORWARD_FILE")" = 0
+    cp "$NFT_SH_PERSIST_DIR/unified.nft" "$WORK/persist.before-remark"
+    run_ok "修改备注" remark-forward 8081 '新 备注'
+    status_has "status 显示新备注" '本地:8081 → 10.10.2.2:80  # 新 备注'
+    check "修改备注不重写持久化规则" cmp -s "$WORK/persist.before-remark" "$NFT_SH_PERSIST_DIR/unified.nft"
+    run_ok "清除备注" remark-forward --clear 8081
+    status_has "清除后 status 不再显示备注" '# 新 备注' lacks
+    run_ok "重新设置备注" remark-forward 8081 '待删除'
+    run_ok "删除带备注的转发" del-forward 8081
+    check "删除最后一条有备注的转发后不留备注文件" test ! -e "$WORK/forward.remarks"
 
     test_rollback
 

@@ -292,7 +292,14 @@ has "端口段走映射表"          "$rules" 'fib daddr type local udp dport 10
 has "同号端口段保持原端口"    "$rules" 'fib daddr type local tcp dport 30000-30001 counter dnat ip to 192.0.2.11 comment'
 has "masquerade 限定 DNAT"    "$rules" 'ct status dnat ip daddr 192.0.2.10 tcp dport 20000-20002 counter masquerade'
 has "input 默认拒绝"          "$rules" "type filter hook input priority filter; policy drop;"
-has "ICMPv6 匹配扩展头"       "$rules" "meta l4proto icmpv6 accept"
+has "ICMPv6 邻居发现限定 hoplimit 255" "$rules" "icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept"
+has "MLD 查询限定链路本地且 hoplimit 1" "$rules" "ip6 saddr fe80::/10 ip6 hoplimit 1 icmpv6 type mld-listener-query accept"
+lacks "不再无条件放行全部 ICMPv6" "$rules" "meta l4proto icmpv6 accept"
+lacks "不放行 ICMPv6 echo-request" "$rules" "echo-request"
+lacks "不放行 ICMPv6 重定向"   "$rules" "nd-redirect"
+lacks "ICMPv6 不用 ip6 nexthdr 匹配（扩展头会漏判）" "$rules" "ip6 nexthdr"
+in_chain=$(sed -n '/chain input {/,/^	}/p' <<< "$rules")
+has "ICMPv6 规则位于白名单集合之前" "$(grep -n 'nd-neighbor-solicit\|@allowed_ips_v6' <<< "$in_chain" | head -n 1)" "nd-neighbor-solicit"
 has "forward 默认放行"        "$rules" "type filter hook forward priority filter; policy accept;"
 has "只拦截 DNAT 新连接"      "$rules" "ct status dnat drop"
 lacks "不再生成 dnat to（inet 表必须写 dnat ip to）" "$rules" "dnat to "
@@ -307,6 +314,7 @@ echo 0 > "$NFT_SH_ENABLED_FILE"
 rules=$(build_ruleset 2>/dev/null)
 has "关闭时 input 放行"       "$rules" "type filter hook input priority filter; policy accept;"
 lacks "关闭时不拦截转发"      "$rules" "ct status dnat drop"
+lacks "关闭时 input 不含 ICMPv6 限制" "$rules" "nd-neighbor-solicit"
 has "关闭时仍保留转发"        "$rules" "dnat ip to 192.0.2.10:80"
 
 # ---------------------------------------------------------------- 空配置
@@ -631,6 +639,220 @@ eq "无效开关不会关闭白名单"          "1" "$(cat "$NFT_SH_ENABLED_FILE
 eq "无效备份不会部分覆盖白名单"      '203.0.113.7' "$(cat "$NFT_SH_WHITELIST_FILE")"
 CLI_MODE=0
 
+# ---------------------------------------------------------------- 转发备注
+rn() { if remark_normalize "$1"; then printf 'OK:%s' "$REMARK_VALUE"; else printf 'ERR'; fi; }
+eq "备注裁掉首尾空格"           "OK:香港 Web #1" "$(rn '  香港 Web #1  ')"
+eq "纯空格备注视为无备注"       "OK:" "$(rn '   ')"
+eq "空备注合法"                 "OK:" "$(rn '')"
+eq "备注允许 emoji 和常见符号"  "OK:🚀 节点 (HK) /a:b@c_-" "$(rn '🚀 节点 (HK) /a:b@c_-')"
+eq "字面反斜杠序列原样保留"     'OK:a\033b\c\n' "$(rn 'a\033b\c\n')"
+eq "不间断空格不是控制字符"     $'OK:\xc2\xa0x' "$(rn $'\xc2\xa0x')"
+for bad in 'a|b' $'foo\rbar' $'\tfoo' $'foo\n' $'foo\tbar' $'\033[31mred' $'x\x7fy' $'x\xc2\x9by' $'x\xc2\x80y'; do
+    eq "拒绝备注 $(printf '%q' "$bad")（先检查原始输入，不能先裁剪）" "ERR" "$(rn "$bad")"
+done
+h42=$(printf '汉%.0s' {1..42}); h43=$(printf '汉%.0s' {1..43})
+eq "42 个汉字（126 字节）通过"  "OK:$h42" "$(rn "$h42")"
+eq "43 个汉字（129 字节）拒绝"  "ERR" "$(rn "$h43")"
+a128=$(printf 'a%.0s' {1..128}); a129=$(printf 'a%.0s' {1..129})
+eq "128 字节通过"               "OK:$a128" "$(rn "$a128")"
+eq "129 字节拒绝"               "ERR" "$(rn "$a129")"
+remark_normalize $'x\033y'
+lacks "失败原因不含备注原文"    "$REMARK_ERROR" $'\033'
+eq "备注键使用规范化端口段"     "ipv4|10000-10002|192.0.2.10|20000-20002" "$(remark_key 10000 10002 192.0.2.10 20000 20002 ipv4)"
+eq "备注键默认 ipv4"            "ipv4|8080|1.2.3.4|80" "$(remark_key 8080 8080 1.2.3.4 80 80)"
+
+eq "备注文件随测试转发文件隔离" "$WORK/forward.remarks" "$REMARK_FILE"
+eq "默认备注文件路径" "/etc/port_forward_nft.remarks" \
+    "$(env -u NFT_SH_FORWARD_FILE -u NFT_SH_REMARK_FILE bash -c 'source "$1"; printf %s "$REMARK_FILE"' _ "$ROOT/nft.sh")"
+eq "转发文件无 .conf 后缀时同目录追加" "$WORK/fw.remarks" \
+    "$(env -u NFT_SH_REMARK_FILE NFT_SH_FORWARD_FILE="$WORK/fw" bash -c 'source "$1"; printf %s "$REMARK_FILE"' _ "$ROOT/nft.sh")"
+eq "NFT_SH_REMARK_FILE 优先" "$WORK/custom.remarks" \
+    "$(NFT_SH_REMARK_FILE="$WORK/custom.remarks" bash -c 'source "$1"; printf %s "$REMARK_FILE"' _ "$ROOT/nft.sh")"
+
+K='ipv4|80|1.2.3.4|80'
+printf '%s\n' 'ipv4|80|1.2.3.4|8080|x' 'ipv4|80|1.2.3.4|80-90|y' > "$WORK/rk"
+eq "键边界: 80 不匹配 8080 / 80-90 的备注" "" "$(remark_get "$K" "$WORK/rk")"
+printf '%s\n' 'ipv4|80|1.2.3.4|80|trail|' 'ipv4|80|1.2.3.4|80|   ' $'ipv4|80|1.2.3.4|80|bad\033[31m' \
+    'ipv4|80|1.2.3.4|80|  手工 多空格  ' 'ipv4|80|1.2.3.4|80|second' > "$WORK/rk"
+eq "跳过坏行和纯空格行、裁掉首尾空格、重复键取第一条" "手工 多空格" "$(remark_get "$K" "$WORK/rk")"
+printf 'ipv6|8443|2001:db8::10|443|备用' > "$WORK/rk"
+eq "IPv6 键，末行无换行" "备用" "$(remark_get 'ipv6|8443|2001:db8::10|443' "$WORK/rk")"
+eq "备注文件不存在时为空" "" "$(remark_get "$K" "$WORK/no-such-file")"
+
+rm -f "$REMARK_FILE"
+: > "$NFT_SH_FORWARD_FILE"
+ok "带备注的转发校验"           fwd_validate 8080 192.0.2.10 80 ipv4 '  香港 Web  '
+eq "FWD_REMARK 已规范化"        "香港 Web" "$FWD_REMARK"
+ok "不带备注的转发校验"         fwd_validate 9090 192.0.2.10 90
+eq "连续校验 FWD_REMARK 不残留" "" "$FWD_REMARK"
+no "转发校验拒绝非法备注"       fwd_validate 9090 192.0.2.10 90 ipv4 $'a\tb'
+fwd_validate 9090 192.0.2.10 90 >/dev/null 2>&1 && fwd_append >/dev/null
+rules_plain=$(build_ruleset 2>/dev/null)
+cp "$NFT_SH_FORWARD_FILE" "$WORK/forward.plain"
+: > "$NFT_SH_FORWARD_FILE"
+fwd_validate 9090 192.0.2.10 90 ipv4 '有备注' >/dev/null 2>&1 && fwd_append >/dev/null
+ok "带备注添加后转发文件与无备注时逐字节一致" cmp -s "$WORK/forward.plain" "$NFT_SH_FORWARD_FILE"
+eq "备注不影响生成的规则"       "$rules_plain" "$(build_ruleset 2>/dev/null)"
+eq "备注单独记录"               'ipv4|9090|192.0.2.10|90|有备注' "$(cat "$REMARK_FILE")"
+fwd_validate 8080 192.0.2.10 80 >/dev/null 2>&1 && fwd_append >/dev/null
+has "列表显示备注"              "$(show_forwards)" "ipv4 本地:9090 → 192.0.2.10:90  # 有备注"
+lacks "无备注的转发不显示 #"    "$(show_forwards | grep ':8080 ')" "#"
+remark_set 'ipv4|9090|192.0.2.10|90' 'x\033[31m\c尾'
+has "列表原样输出反斜杠序列"    "$(show_forwards)" '# x\033[31m\c尾'
+out=$(fwd_validate 9090 192.0.2.11 91 2>&1)
+has "冲突提示带备注且原样输出（\\c 不截断）" "$out" '本地 9090 → 192.0.2.10:90  # x\033[31m\c尾'
+lacks "冲突提示不解释转义"      "$out" $'\033[31m'
+out=$(fwd_remove_index 1)
+has "删除提示原样显示旧备注"    "$out" '# x\033[31m\c尾'
+no "删除最后一条有备注的转发后不留备注文件" test -e "$REMARK_FILE"
+eq "删除只影响转发文件中的目标行" '8080|192.0.2.10|80' "$(cat "$NFT_SH_FORWARD_FILE")"
+
+: > "$NFT_SH_FORWARD_FILE"
+fwd_validate 8080 192.0.2.10 80 ipv4 '旧目标' >/dev/null 2>&1 && fwd_append >/dev/null
+: > "$NFT_SH_FORWARD_FILE"     # 模拟旧版本或手工删除转发行，备注残留
+fwd_validate 8080 192.0.2.20 80 >/dev/null 2>&1 && fwd_append >/dev/null
+eq "同端口改目标后不继承旧备注" "" "$(remark_get 'ipv4|8080|192.0.2.20|80')"
+no "孤儿备注在下次写入时被清理" test -e "$REMARK_FILE"
+remark_set 'ipv4|8080|192.0.2.20|80' '残留'
+: > "$NFT_SH_FORWARD_FILE"
+fwd_validate 8080 192.0.2.20 80 >/dev/null 2>&1 && fwd_append >/dev/null
+no "重建同一条转发时先清掉残留备注" test -e "$REMARK_FILE"
+printf '8080|192.0.2.20|80\n9090|192.0.2.20|90\n' > "$NFT_SH_FORWARD_FILE"
+printf '%s\n' 'ipv4|8080|192.0.2.20|80|first' 'ipv4|9090|192.0.2.20|90|a' 'ipv4|8080|192.0.2.20|80|second' \
+    'ipv4|9090|192.0.2.20|90|b' > "$REMARK_FILE"
+remark_set 'ipv4|8080|192.0.2.20|80' 'new'
+eq "remark_set 去重：目标键只剩新值，其他键保留第一条" \
+    'ipv4|9090|192.0.2.20|90|a|ipv4|8080|192.0.2.20|80|new|' "$(tr '\n' '|' < "$REMARK_FILE")"
+remark_set 'ipv4|8080|192.0.2.20|80' ''
+remark_set 'ipv4|9090|192.0.2.20|90' ''
+no "清空最后一条备注后删除文件" test -e "$REMARK_FILE"
+
+# 菜单与命令行判定一致（首尾制表符都拒绝）
+printf '18100|192.0.2.10|80\n' > "$NFT_SH_FORWARD_FILE"
+no "菜单 15 拒绝带制表符的备注"  edit_forward_remark < <(printf '1\n\tfoo\n')
+ok "菜单 15 设置备注"            edit_forward_remark < <(printf '1\n 菜单备注 \n')
+eq "菜单 15 备注已规范化"        "菜单备注" "$(remark_get 'ipv4|18100|192.0.2.10|80')"
+ok "菜单 15 留空但不确认"        edit_forward_remark < <(printf '1\n\nn\n')
+eq "不确认时备注保留"            "菜单备注" "$(remark_get 'ipv4|18100|192.0.2.10|80')"
+ok "菜单 15 留空并确认清除"      edit_forward_remark < <(printf '1\n\ny\n')
+no "菜单清除最后一条备注后不留文件" test -e "$REMARK_FILE"
+no "菜单 4 拒绝带制表符的备注"   add_forward_single < <(printf 'ipv4\n192.0.2.10\n81\n18101\n\tfoo\n')
+begin_action
+ok "菜单 4 带备注添加"           add_forward_single < <(printf 'ipv4\n192.0.2.10\n81\n18101\n 菜单添加 \ny\n')
+end_action
+eq "菜单 4 备注已写入"           "菜单添加" "$(remark_get 'ipv4|18101|192.0.2.10|81')"
+no "菜单 5 拒绝带制表符的备注"   add_forward_range < <(printf 'ipv4\n192.0.2.10\n20100\n20101\n18200\n18201\n\tfoo\n')
+begin_action
+ok "菜单 5 端口段带备注添加"     add_forward_range < <(printf 'ipv4\n192.0.2.10\n20100\n20101\n18200\n18201\n 端口段备注 \ny\n')
+end_action
+eq "菜单 5 端口段备注已写入"     "端口段备注" "$(remark_get 'ipv4|18200-18201|192.0.2.10|20100-20101')"
+
+# 命令行
+: > "$NFT_SH_FORWARD_FILE"
+rm -f "$REMARK_FILE"
+ok "add-forward --remark（选项在前）" run_cli add-forward --remark '香港 节点' 18080 192.0.2.10 80
+ok "add-forward 选项在后"             run_cli add-forward 18081 192.0.2.10 81 --listen-family ipv4 --remark 'B 节点'
+ok "add-forward -- 结束选项"          run_cli add-forward --remark C -- 18082 192.0.2.10 82
+eq "选项在前的备注"                   "香港 节点" "$(remark_get 'ipv4|18080|192.0.2.10|80')"
+eq "选项在后的备注"                   "B 节点" "$(remark_get 'ipv4|18081|192.0.2.10|81')"
+eq "命令行添加不改变转发文件格式"     '18080|192.0.2.10|80|18081|192.0.2.10|81|18082|192.0.2.10|82|' "$(tr '\n' '|' < "$NFT_SH_FORWARD_FILE")"
+no "add-forward 拒绝非法备注"         run_cli add-forward --remark $'a\nb' 18083 192.0.2.10 83
+eq "非法备注不写入转发"               "0" "$(grep -c 18083 "$NFT_SH_FORWARD_FILE")"
+run_cli add-forward 18084 192.0.2.10 84 --remark >/dev/null 2>&1
+eq "--remark 缺少参数返回 2"          "2" "$?"
+run_cli add-forward --bogus 18084 192.0.2.10 84 >/dev/null 2>&1
+eq "未知选项返回 2"                   "2" "$?"
+run_cli add-forward '--listen-family remark' x 18084 192.0.2.10 84 >/dev/null 2>&1
+eq "含空格的伪造选项返回 2"           "2" "$?"
+: > "$FAKE_NFT_STATE/calls"
+ok "remark-forward 修改"              run_cli remark-forward 18080 '新备注'
+lacks "修改备注不重载规则"            "$(cat "$FAKE_NFT_STATE/calls")" "-f "
+eq "remark-forward 已修改"            "新备注" "$(remark_get 'ipv4|18080|192.0.2.10|80')"
+ok "remark-forward 空字符串清除"      run_cli remark-forward 18080 ''
+eq "空字符串已清除"                   "" "$(remark_get 'ipv4|18080|192.0.2.10|80')"
+ok "remark-forward 重新设置"          run_cli remark-forward 18080 again
+ok "remark-forward --clear"           run_cli remark-forward --clear 18080
+eq "--clear 已清除"                   "" "$(remark_get 'ipv4|18080|192.0.2.10|80')"
+run_cli remark-forward --clear 18080 extra >/dev/null 2>&1
+eq "--clear 与备注同时传入返回 2"     "2" "$?"
+run_cli remark-forward 18080 >/dev/null 2>&1
+eq "缺少备注参数返回 2"               "2" "$?"
+no "remark-forward 找不到端口"        run_cli remark-forward 19999 x
+no "remark-forward 拒绝非法备注"      run_cli remark-forward 18081 $'\tB'
+eq "非法备注不覆盖原备注"             "B 节点" "$(remark_get 'ipv4|18081|192.0.2.10|81')"
+ok "以 - 开头的备注用 -- 传入"        run_cli remark-forward 18081 -- -备用
+eq "以 - 开头的备注"                  "-备用" "$(remark_get 'ipv4|18081|192.0.2.10|81')"
+printf 'ipv6|18080|2001:db8::10|80\n' >> "$NFT_SH_FORWARD_FILE"
+out=$(run_cli remark-forward 18080 x 2>&1); rc=$?
+eq "双族同端口修改备注失败"           "1" "$rc"
+has "提示指定入站族"                  "$out" "--listen-family"
+lacks "不再重复报“没有找到”"          "$out" "没有找到"
+lacks "删除命令同样不重复报错"        "$(run_cli del-forward 18080 2>&1)" "没有找到"
+ok "指定 --listen-family 修改备注"    run_cli remark-forward --listen-family ipv6 18080 v6备注
+eq "IPv6 入站转发的备注"              "v6备注" "$(remark_get 'ipv6|18080|2001:db8::10|80')"
+ok "del-forward 选项放在端口后"       run_cli del-forward 18080 --listen-family ipv6
+eq "del-forward 后置选项删除了 IPv6 条目及备注" "" "$(remark_get 'ipv6|18080|2001:db8::10|80')"
+
+# 写入失败与回滚
+saved_remark_file="$REMARK_FILE"
+: > "$WORK/notadir"
+REMARK_FILE="$WORK/notadir/remarks"       # 父路径是普通文件：root 或 Windows 下都必然写失败
+cp "$NFT_SH_FORWARD_FILE" "$WORK/forward.before"
+no "备注写入失败时 add-forward 失败"   run_cli add-forward --remark x 18090 192.0.2.10 90
+ok "备注写入失败后转发文件逐字节恢复" cmp -s "$WORK/forward.before" "$NFT_SH_FORWARD_FILE"
+no "备注写入失败时 remark-forward 失败" run_cli remark-forward 18081 x
+REMARK_FILE="$saved_remark_file"
+cp "$REMARK_FILE" "$WORK/remark.before"
+: > "$FAKE_NFT_STATE/fail"
+no "规则加载失败时 add-forward 失败"   run_cli add-forward --remark y 18091 192.0.2.10 91
+ok "加载失败后备注文件恢复"           cmp -s "$WORK/remark.before" "$REMARK_FILE"
+rm -f "$REMARK_FILE"
+no "加载失败（原本无备注文件）"        run_cli add-forward --remark z 18092 192.0.2.10 92
+no "加载失败后删回原本不存在的备注文件" test -e "$REMARK_FILE"
+rm -f "$FAKE_NFT_STATE/fail"
+
+# 导出 / 导入
+printf '8080|192.0.2.10|80\n' > "$NFT_SH_FORWARD_FILE"
+printf 'ipv4|8080|192.0.2.10|80|往返\n' > "$REMARK_FILE"
+mkdir "$WORK/export"
+(cd "$WORK/export" && export_config >/dev/null)
+backup=$(find "$WORK/export" -name 'nftables_backup_*.tar.gz' | head -n 1)
+rm -f "$REMARK_FILE"
+begin_action
+ok "导入带备注的备份"                 import_config <<< "$backup"
+end_action
+eq "导出导入往返保留备注"             'ipv4|8080|192.0.2.10|80|往返' "$(cat "$REMARK_FILE")"
+printf '%s\n' $'ipv4|8080|192.0.2.10|80|坏\t行' '@|at-key' '*|star-key' \
+    "a[\$(touch $WORK/remark-pwn)]|pwn" 'ipv4|8080|192.0.2.10|80|第一' 'ipv4|8080|192.0.2.10|80|第二' \
+    'ipv4|9999|192.0.2.10|99|孤儿' > "$REMARK_FILE"
+tar -czf "$WORK/remark-dirty.tar.gz" -C / "${NFT_SH_FORWARD_FILE#/}" "${REMARK_FILE#/}"
+rm -f "$REMARK_FILE"
+begin_action
+ok "导入含坏行和重复键的备注"         import_config <<< "$WORK/remark-dirty.tar.gz"
+end_action
+eq "导入跳过坏行，重复键只取第一条"   'ipv4|8080|192.0.2.10|80|第一' "$(cat "$REMARK_FILE")"
+no "恶意备注键不执行 shell 内容"      test -e "$WORK/remark-pwn"
+printf 'ipv4|9999|192.0.2.10|99|孤儿\n' > "$REMARK_FILE"
+tar -czf "$WORK/remark-orphan.tar.gz" -C / "${NFT_SH_FORWARD_FILE#/}" "${REMARK_FILE#/}"
+printf 'ipv4|8080|192.0.2.10|80|现有\n' > "$REMARK_FILE"
+begin_action
+ok "导入备注全部无效的备份"           import_config <<< "$WORK/remark-orphan.tar.gz"
+end_action
+no "过滤后 0 条有效时不留 0 字节备注文件" test -e "$REMARK_FILE"
+tar -czf "$WORK/no-remark.tar.gz" -C / "${NFT_SH_FORWARD_FILE#/}"
+printf 'ipv4|8080|192.0.2.10|80|现有\n' > "$REMARK_FILE"
+begin_action
+ok "导入有转发无备注的备份"           import_config <<< "$WORK/no-remark.tar.gz"
+end_action
+no "有转发无备注的备份会清除现有备注" test -e "$REMARK_FILE"
+tar -czf "$WORK/wl-only.tar.gz" -C / "${NFT_SH_WHITELIST_FILE#/}"
+printf 'ipv4|8080|192.0.2.10|80|现有\n' > "$REMARK_FILE"
+begin_action
+ok "导入只含白名单的备份"             import_config <<< "$WORK/wl-only.tar.gz"
+end_action
+eq "只含白名单的备份不动现有备注"     'ipv4|8080|192.0.2.10|80|现有' "$(cat "$REMARK_FILE")"
+CLI_MODE=0
+
 # Deployment is data, never executable shell input; only known unique keys.
 mkdir -p "$TRANSLATE_DIR"
 printf 'id=nftsh\nipv4=198.18.241\nipv6=fd73:6866:7400\n' > "$WORK/deployment.valid"
@@ -653,10 +875,12 @@ no "拒绝无效模块版本" translation_version_supported '4.1.foo'
 context_roundtrip() (
     mkdir "$WORK/context-roundtrip"
     WHITELIST_FILE='literal $(touch should-not-run) with spaces'
+    REMARK_FILE="$WORK/context remarks"
     NFT_SH_XLATE_ID=custom1; NFT_SH_XLATE_V4=198.19.236; NFT_SH_XLATE_V6=fd73:7465:7374
     save_rollback_context "$WORK/context-roundtrip" || exit 1
-    WHITELIST_FILE=changed; NFT_SH_XLATE_ID=changed
+    WHITELIST_FILE=changed; NFT_SH_XLATE_ID=changed; REMARK_FILE=changed
     load_rollback_context "$WORK/context-roundtrip" || exit 1
+    [ "$REMARK_FILE" = "$WORK/context remarks" ] &&
     [ "$WHITELIST_FILE" = 'literal $(touch should-not-run) with spaces' ] &&
         [ "$NFT_SH_XLATE_ID" = custom1 ] && [ "$NFT_SH_XLATE_V4" = 198.19.236 ] && [ "$NFT_SH_XLATE_V6" = fd73:7465:7374 ]
 )

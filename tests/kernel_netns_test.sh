@@ -361,6 +361,23 @@ NFT
     expect 'missing translation route fails closed' deny udp 2001:db8:201::1 31000 2001:db8:201::2 10.201.2.2 20000 99
     bash "$ROOT/nft.sh" apply >/dev/null
     expect 'apply repairs missing translation route' allow udp 2001:db8:201::1 31000 2001:db8:201::2 10.201.2.2 20000 99
+    # Remarks live in a separate file: the forward declaration stays byte-identical,
+    # translation_current keeps holding and no Jool instance is rebuilt.
+    remark_ok=1
+    xl46_before=$(ip -o link show nftsh46 2>/dev/null | cut -d: -f1 || true)
+    for remark in '跨族 备注' '改后 备注' ''; do
+        bash "$ROOT/nft.sh" remark-forward --listen-family ipv4 32000 "$remark" > "$WORK/remark.log" 2>&1 || remark_ok=0
+        if [ -n "$remark" ]; then
+            grep -qxF "ipv4|32000|2001:db8:202::2|20000|$remark" "$WORK/forward.remarks" || remark_ok=0
+        fi
+        bash -c 'source "$1"; translation_current' _ "$ROOT/nft.sh" || remark_ok=0
+    done
+    xl46_after=$(ip -o link show nftsh46 2>/dev/null | cut -d: -f1 || true)
+    [ -n "$xl46_before" ] && [ "$xl46_before" = "$xl46_after" ] || remark_ok=0
+    [ ! -e "$WORK/forward.remarks" ] || remark_ok=0
+    if [ "$remark_ok" = 1 ]; then echo 'PASS: cross-family remark changes keep translation current'; PASS=$((PASS + 1))
+    else echo 'FAIL: cross-family remark changes disturbed translation'; FAIL=$((FAIL + 1)); cat "$WORK/remark.log"; fi
+    expect 'static BIB works after remark changes' allow udp 10.201.1.1 32000 10.201.1.2 2001:db8:202::2 20000 99
     # Fail once during the second instance, after the first was already rebuilt.
     # The unmodified backend must then be rebuilt from the running declaration.
     mkdir "$WORK/failbin"

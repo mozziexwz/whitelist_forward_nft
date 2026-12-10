@@ -6,8 +6,9 @@
 
 ## 功能
 
-- **白名单**：启用后只有白名单里的 IP / 网段（支持 IPv4、IPv6、CIDR）能访问本机和转发端口
+- **白名单**：启用后只有白名单里的 IP / 网段（支持 IPv4、IPv6、CIDR）能访问本机和转发端口；非白名单的 IPv4 和 IPv6 地址都收不到任何响应（包括 ping），IPv6 只额外放行本链路必需的邻居发现和 MLD 查询
 - **端口转发**：单端口或端口段，TCP+UDP 同时转发；本地端口段和目标端口段可以不同，按顺序一一对应
+- **转发备注**：添加转发时可填写备注，已有转发可随时修改或清除；备注单独保存，改备注不重载规则、不中断连接
 - **规则生效与恢复**：nft 规则在单个事务中加载。跨族转发还涉及 Jool、namespace 和路由，切换时先封闭转换路径，失败时恢复配置；重建转换实例可能中断已有连接
 - **防失联**
   - 应用规则前检查当前 SSH 来源 IP 是否在白名单内，不在会提示先加入
@@ -98,9 +99,12 @@ nft.sh apply                               按配置文件重新应用全部规�
 nft.sh add-ip <IP/CIDR>                    添加白名单（如 1.2.3.4、1.2.3.0/24、2001:db8::/32）
 nft.sh del-ip <IP/CIDR>                    删除白名单
 nft.sh whitelist on|off                    启用 / 关闭白名单
-nft.sh add-forward [--listen-family ipv4|ipv6] <本地端口> <目标IP> <目标端口>
+nft.sh add-forward [--listen-family ipv4|ipv6] [--remark <备注>] <本地端口> <目标IP> <目标端口>
                                            添加 TCP+UDP 转发，端口可写成段，如 10000-10010
 nft.sh del-forward [--listen-family ipv4|ipv6] <本地端口>
+nft.sh remark-forward [--listen-family ipv4|ipv6] <本地端口> <备注>
+nft.sh remark-forward [--listen-family ipv4|ipv6] --clear <本地端口>
+                                           修改 / 清除转发备注（只改备注，不重载规则）
 nft.sh ip-forward                          开启 IPv4 转发
 nft.sh install-jool                        安装并验证跨族依赖，不应用防火墙
 nft.sh check-jool                          只读检查 Jool 工具、当前内核和模块
@@ -130,6 +134,17 @@ bash nft.sh del-forward --listen-family ipv6 11000
 
 IPv4 与 IPv6 可以复用相同入口端口；同族范围不得重叠。两族都有相同端口时，删除必须指定地址族，或在菜单中按编号删除。
 
+备注示例：
+
+```bash
+bash nft.sh add-forward --remark '香港节点 Web' 8080 203.0.113.10 80
+bash nft.sh remark-forward 8080 '香港节点 备用'     # 修改
+bash nft.sh remark-forward --clear 8080             # 清除（传空字符串 '' 效果相同）
+bash nft.sh remark-forward 8080 -- -开头的备注       # 备注以 - 开头时用 -- 结束选项
+```
+
+选项可以放在端口参数前面或后面。菜单 4 / 5 添加转发时可直接填写备注，菜单 **15 修改转发备注** 按编号修改已有转发；留空表示清除，会再确认一次。备注在 `status`、菜单列表和 `print-plan` 中显示为 `# 备注`，最多 128 字节（约 42 个汉字），不能包含 `|`、换行、制表符等控制字符。备注不写入 nftables 规则，`nft list ruleset` 中仍只显示 `nft.sh <端口>`。修改备注只改备注文件，不重载规则，也不需要 60 秒确认。
+
 非交互运行（如 cron）时，可能导致失联的操作会被拒绝；确认无误可以设置 `NFT_SH_FORCE=1`。
 该变量不能绕过 SSH 端口和转发端口重叠检查。
 
@@ -152,6 +167,7 @@ nft delete table inet unified
 |---|---|
 | `/etc/nftables_whitelist.txt` | 白名单，每行一个 IP 或 CIDR |
 | `/etc/port_forward_nft.conf` | 旧三字段或新增 `入口族\|本地端口\|目标IP\|目标端口` |
+| `/etc/port_forward_nft.remarks` | 转发备注，`入口族\|本地端口\|目标IP\|目标端口\|备注`；只在有备注时存在 |
 | `/etc/nftables_whitelist_enabled` | 白名单开关，`1` 启用 / `0` 关闭 |
 | `/etc/nftables.d/unified.nft` | 生成的规则，开机时加载 |
 | `/etc/nftables.conf`（RHEL 系为 `/etc/sysconfig/nftables.conf`） | 追加一行 `include "/etc/nftables.d/unified.nft"` |
@@ -164,7 +180,9 @@ nft delete table inet unified
 
 另外会执行 `systemctl enable nftables`，保证重启后自动加载规则。
 
-旧三字段配置始终表示 IPv4→IPv4；新增规则使用 `入口族|本地端口|目标IP|目标端口`。导入导出兼容旧备份，并保存经过校验的部署参数；不包含模块、二进制或动态会话。退回 v2.0.0 前需要撤销跨族资源并恢复旧格式配置。
+旧三字段配置始终表示 IPv4→IPv4；新增规则使用 `入口族|本地端口|目标IP|目标端口`。导入导出兼容旧备份，并保存经过校验的部署参数和备注；不包含模块、二进制或动态会话。导入时只保留能对上导入后转发的备注；备份里有转发但没有备注（如旧版备份）时，导入后不再有备注。退回 v2.0.0 前需要撤销跨族资源并恢复旧格式配置。
+
+备注按完整的转发（入口族、本地端口、目标 IP、目标端口）对应。手工编辑 `/etc/port_forward_nft.conf` 改了目标后，原备注不再显示，并会在下次写入备注时清理。转发配置格式没有变化，退回旧版本时旧版直接忽略备注文件。
 
 首次使用跨族功能时，可通过环境变量指定未冲突的内部资源，随后保存到部署文件：
 
@@ -181,7 +199,7 @@ IPv4 参数是内部 `/24` 的前三段，允许私网和 `198.18.0.0/15` 测试
 
 ```bash
 bash nft.sh        # 菜单 10 → 3：删除本脚本的防火墙表、持久化文件和配置
-rm -f /etc/nftables_whitelist.txt /etc/port_forward_nft.conf /etc/nftables_whitelist_enabled
+rm -f /etc/nftables_whitelist.txt /etc/port_forward_nft.conf /etc/port_forward_nft.remarks /etc/nftables_whitelist_enabled
 rm -f /etc/sysctl.d/99-nft-sh-forward.conf   # 不再需要本脚本持久化转发设置时
 ```
 
@@ -193,7 +211,8 @@ rm -f /etc/sysctl.d/99-nft-sh-forward.conf   # 不再需要本脚本持久化转
 - **系统里还有其他 nftables 表？** `nft.sh status` 会列出它们。那些表里的规则会和本脚本同时生效，本脚本不会修改它们。
 - **公网 IP 经常变化？** 可以把运营商的整个网段加入白名单，例如 `1.2.3.0/24`。
 - **IPv4 转发通，IPv6 转发不通？** 白名单按地址族分别匹配。白名单开启但 IPv6 集合为空时，新的 IPv6 转发连接会被拒绝；请在菜单 1 添加测试客户端实际使用的 IPv6 地址或自己控制的网段。此处填写客户端来源，而非 VPS 自身 IPv6。
-- **从旧版本升级？** 旧三字段规则继续有效，替换脚本后在菜单里选择 8 重新应用规则。新增 IPv6 条目使用四字段，降级前需撤销跨族资源并恢复旧配置。旧版可能删除 `inet filter` 表，本版本只清理项目自己的表。
+- **白名单启用后，监控显示 IPv6 离线？** 非白名单 IPv6 地址现在和 IPv4 一样收不到 ping 回复。云服务商监控、探针等外部探活的来源 IP 需要加入白名单。同一二层网段（同 VLAN）的邻居仍能完成邻居发现，这与 IPv4 下无法在三层屏蔽同网段 ARP 相同；跨过路由器的公网地址无法触发。
+- **从旧版本升级？** 旧三字段规则继续有效，替换脚本后在菜单里选择 8（或运行 `apply`）重新应用规则，新的 IPv6 ICMP 规则也在这时生效。新增 IPv6 条目使用四字段，降级前需撤销跨族资源并恢复旧配置。旧版可能删除 `inet filter` 表，本版本只清理项目自己的表。
 
 ## 开发与测试
 
@@ -221,6 +240,11 @@ rm -f /etc/sysctl.d/99-nft-sh-forward.conf   # 不再需要本脚本持久化转
 前台确认等待 60 秒；独立后台保护约在 65 秒后尝试恢复。systemd 定时器使用 1 秒精度，SELinux 开启时通过标准输入读取回滚规则，无需关闭 SELinux。
 
 ## 更新说明
+
+### 主分支（未发布）
+
+- 白名单启用时，非白名单 IPv6 地址不再收到 ping 等 ICMPv6 回复，与 IPv4 一致；只放行 hoplimit 255 的邻居发现和链路本地 MLD 查询，ICMPv6 错误报文按连接跟踪放行
+- 新增转发备注：`add-forward --remark`、`remark-forward`、菜单 4 / 5 填写备注、菜单 15 修改备注；备注单独保存，导入导出包含备注
 
 ### v2.1.0
 
